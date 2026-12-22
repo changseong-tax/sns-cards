@@ -1,0 +1,24 @@
+name: naver-test
+on: workflow_dispatch
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check
+        shell: python
+        run: |
+          import urllib.request
+          import xml.etree.ElementTree as ET
+          url = "https://rss.blog.naver.com/shtax1138.xml"
+          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              data = r.read()
+          items = ET.fromstring(data).findall(".//item")
+          print("글 개수:", len(items))
+          for i in items[:5]:
+              print(i.findtext("pubDate"), "|", i.findtext("title"), "|", i.findtext("link"))
+          if not items:
+              raise SystemExit("실패: 글 목록이 비어 있음")
+          print("성공: 네이버 블로그 확인 가능")
