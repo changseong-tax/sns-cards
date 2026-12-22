@@ -1,0 +1,172 @@
+name: sns-publish
+on:
+  schedule:
+    # 한국시간 화·목·토 10:07, 10:37, 11:17, 12:37
+    - cron: "7,37 1 * * 2,4,6"
+    - cron: "17 2 * * 2,4,6"
+    - cron: "37 3 * * 2,4,6"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = 점검만, publish = 실제 게시"
+        type: choice
+        options: [check, publish]
+        default: check
+permissions:
+  contents: write
+concurrency:
+  group: sns-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: publish
+        shell: python
+        env:
+          INSTAGRAM_TOKEN: ${{ secrets.INSTAGRAM_TOKEN }}
+          THREADS_TOKEN: ${{ secrets.THREADS_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          GIT_AUTHOR_NAME: sns-bot
+          GIT_AUTHOR_EMAIL: sns-bot@users.noreply.github.com
+          GIT_COMMITTER_NAME: sns-bot
+          GIT_COMMITTER_EMAIL: sns-bot@users.noreply.github.com
+        run: |
+          import json, os, re, subprocess, sys, time, html
+          import urllib.error, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+          from datetime import date, datetime, timedelta, timezone
+          from email.utils import parsedate_to_datetime
+          from pathlib import Path
+
+          IG, TH = "https://graph.facebook.com/v27.0", "https://graph.threads.net/v1.0"
+          IG_ID, IG_NAME, TH_NAME = "17841434469404274", "s.h_tax", "s_h.tax"
+          RSS = "https://rss.blog.naver.com/shtax1138.xml"
+          IG_T, TH_T = os.environ["INSTAGRAM_TOKEN"].strip(), os.environ["THREADS_TOKEN"].strip()
+          MODE = os.environ.get("MODE") or "publish"
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          NOW = datetime.now(timezone(timedelta(hours=9)))
+          TODAY = NOW.date()
+          WAIT = 10
+
+          def call(url, method="GET", **p):
+              tok = IG_T if url.startswith(IG) else TH_T
+              head = {"User-Agent": "sns-cards"}
+              if tok is IG_T: head["Authorization"] = "Bearer " + tok
+              else: p["access_token"] = tok
+              q = urllib.parse.urlencode(p)
+              if method == "GET": req = urllib.request.Request(url + "?" + q, headers=head)
+              else: req = urllib.request.Request(url, data=q.encode(), headers=head, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  raise RuntimeError(f"HTTP {e.code} " + e.read().decode("utf-8", "replace").replace(tok, "***")) from None
+
+          def norm(s): return re.sub(r"\s+", "", html.unescape(s or ""))
+
+          def blog_titles():
+              req = urllib.request.Request(RSS, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=30) as r: root = ET.fromstring(r.read())
+              return [(norm(i.findtext("title")), parsedate_to_datetime(i.findtext("pubDate")).date()) for i in root.findall(".//item")]
+
+          def git(*a): return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+          def save(d, st):
+              f = d / "status.json"
+              f.write_text(json.dumps(st, ensure_ascii=False, indent=1), "utf-8")
+              git("add", str(f)); git("commit", "-m", f"status {d.name}")
+              for n in range(4):
+                  try: return git("push")
+                  except subprocess.CalledProcessError:
+                      if n == 3: raise
+                      git("pull", "--rebase")
+
+          def ready(url, field):
+              for _ in range(30):
+                  s = call(url, fields=field)[field]
+                  if s == "FINISHED": return
+                  if s != "IN_PROGRESS": raise RuntimeError(f"이미지 처리 상태: {s}")
+                  time.sleep(WAIT)
+              raise RuntimeError("이미지 처리 시간이 너무 오래 걸림")
+
+          def ig_container(imgs, text):
+              u = f"{IG}/{IG_ID}/media"
+              if len(imgs) == 1: c = call(u, "POST", image_url=imgs[0], caption=text)["id"]
+              else:
+                  kids = [call(u, "POST", image_url=i, is_carousel_item="true")["id"] for i in imgs]
+                  for k in kids: ready(f"{IG}/{k}", "status_code")
+                  c = call(u, "POST", media_type="CAROUSEL", children=",".join(kids), caption=text)["id"]
+              ready(f"{IG}/{c}", "status_code")
+              return c, f"{IG}/{IG_ID}/media_publish"
+
+          def th_container(imgs, text):
+              me = call(f"{TH}/me", fields="id")["id"]; u = f"{TH}/{me}/threads"
+              if len(imgs) == 1: c = call(u, "POST", media_type="IMAGE", image_url=imgs[0], text=text)["id"]
+              else:
+                  kids = [call(u, "POST", media_type="IMAGE", image_url=i, is_carousel_item="true")["id"] for i in imgs]
+                  for k in kids: ready(f"{TH}/{k}", "status")
+                  c = call(u, "POST", media_type="CAROUSEL", children=",".join(kids), text=text)["id"]
+              ready(f"{TH}/{c}", "status")
+              return c, f"{TH}/{me}/threads_publish"
+
+          def load(d):
+              if not re.fullmatch(r"[A-Za-z0-9_-]+", d.name): raise ValueError("폴더 이름은 영문·숫자·-·_ 만 가능")
+              p = json.loads((d / "post.json").read_text("utf-8-sig"))
+              for k in ("blog_title", "publish_date", "instagram", "threads"):
+                  if not isinstance(p.get(k), str) or not p[k].strip(): raise ValueError(f"post.json 의 {k} 가 비어 있음")
+              p["day"] = date.fromisoformat(p["publish_date"])
+              if len(p["instagram"]) > 2200: raise ValueError("인스타 문구가 2,200자를 넘음")
+              if p["instagram"].count("#") > 30: raise ValueError("인스타 해시태그가 30개를 넘음")
+              if len(p["threads"]) > 500: raise ValueError("스레드 문구가 500자를 넘음")
+              p["files"] = sorted(d.glob("*.jpg"))
+              if not 1 <= len(p["files"]) <= 10: raise ValueError("카드 이미지는 1~10장이어야 함")
+              for f in p["files"]:
+                  if not re.fullmatch(r"[A-Za-z0-9_-]+\.jpg", f.name): raise ValueError(f"이미지 이름은 영문·숫자만 가능: {f.name}")
+                  if f.read_bytes()[:3] != b"\xff\xd8\xff": raise ValueError(f"JPEG 가 아님: {f.name}")
+                  if f.stat().st_size > 8_000_000: raise ValueError(f"8MB 초과: {f.name}")
+              s = d / "status.json"
+              return p, (json.loads(s.read_text("utf-8")) if s.exists() else {})
+
+          def main():
+              bad = []
+              a = call(f"{IG}/{IG_ID}", fields="username")["username"]
+              b = call(f"{TH}/me", fields="username")["username"]
+              print("인스타 계정:", a, "/ 스레드 계정:", b)
+              if (a, b) != (IG_NAME, TH_NAME): sys.exit("중단: 연결된 계정이 예상과 다름")
+              titles = blog_titles()
+              print("블로그 글 개수:", len(titles))
+              for d in sorted(p for p in Path("posts").glob("*") if p.is_dir()):
+                  try: p, st = load(d)
+                  except Exception as e:
+                      bad.append(d.name); print(f"[{d.name}] 파일 오류: {e}"); continue
+                  left = [k for k in ("instagram", "threads") if not str(st.get(k, "")).startswith("done")]
+                  if not left: continue
+                  if MODE == "check":
+                      print(f"[{d.name}] 점검 통과: {p['publish_date']}, 카드 {len(p['files'])}장, 남은 게시 {left}"); continue
+                  age = (TODAY - p["day"]).days
+                  if age < 0: print(f"[{d.name}] 예정일 전"); continue
+                  if age > 1: print(f"[{d.name}] 예정일이 지나 올리지 않음"); continue
+                  if not any(t == norm(p["blog_title"]) and x >= p["day"] - timedelta(days=3) for t, x in titles):
+                      print(f"[{d.name}] 블로그에 아직 공개되지 않음")
+                      if age or NOW.hour >= 12: bad.append(d.name)
+                      continue
+                  base = f"https://raw.githubusercontent.com/{REPO}/{git('rev-parse', 'HEAD')}/"
+                  imgs = [base + f.as_posix() for f in p["files"]]
+                  for k in left:
+                      if st.get(k) == "publishing":
+                          bad.append(d.name); print(f"[{d.name}] {k}: 지난번에 게시 도중 멈춤. 중복 방지를 위해 다시 올리지 않음. 앱에서 직접 확인 필요"); continue
+                      try:
+                          c, u = (ig_container if k == "instagram" else th_container)(imgs, p[k])
+                          st[k] = "publishing"; save(d, st)
+                          r = call(u, "POST", creation_id=c)["id"]
+                          st[k] = f"done {r}"; print(f"[{d.name}] {k} 게시 완료: {r}"); save(d, st)
+                      except Exception as e:
+                          bad.append(d.name); print(f"[{d.name}] {k} 실패: {e}")
+              if bad: sys.exit("확인 필요: " + ", ".join(sorted(set(bad))))
+              print("정상 종료")
+
+          if __name__ == "__main__": main()
